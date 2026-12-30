@@ -40,15 +40,50 @@ async function load(){
 const draft=()=>lsSet(LS+'-draft',{day:today(),s:ui.s,t:ui.t});
 
 // ---- Giọng đọc và giọng nói
-const voices=l=>(self.speechSynthesis?.getVoices()||[]).filter(v=>{const x=v.lang.toLowerCase().replace('_','-');return x.startsWith(l)&&!/^zh-(hk|mo)|^zh-yue/.test(x)}).sort((a,b)=>(l==='zh')*(/cn|hans/i.test(b.lang)-/cn|hans/i.test(a.lang)));
-let playing=false;const warned={};
+const synth=self.speechSynthesis,ACC={en:'en-US',zh:'zh-CN',fr:'fr-FR'};
+// Giọng đùa vui của Apple: có trong danh sách nhưng nghe không ra chữ.
+const JOKE=/^(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|fred|junior|kathy|ralph|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
+const vlang=v=>v.lang.toLowerCase().replace('_','-');
+const voices=l=>{const sc=v=>(vlang(v).startsWith(ACC[l].toLowerCase())||l==='zh'&&/hans/.test(vlang(v))?4:0)+(JOKE.test(v.name)?-8:0)+(v.localService?1:0);
+  return(synth?.getVoices()||[]).filter(v=>vlang(v).startsWith(l)&&!/^zh-(hk|mo)|^zh-yue/.test(vlang(v))).sort((a,b)=>sc(b)-sc(a))};
+try{synth?.getVoices()}catch{} // gọi sớm để trình duyệt nạp danh sách giọng
+let turn=0,cut=0,held=[],ttsOff=false,sound=null,waiting=null,last='chưa bấm nghe lần nào';const warned={};
+const mark=w=>{last=w;const e=$('tinh-trang');if(e)e.textContent=w};
+const inTab=()=>WEB?'Cài đặt':'Sheri nhớ';
 function speak(lines,rate=1,lang='en'){
-  stopTalk();const V=['airy','buttery'],who=[...new Set(lines.map(x=>x.who||''))];playing=true;
-  if(tts)return tts.speak(lines.map(x=>({text:x.text,voice:V[who.indexOf(x.who||'')%2],language:lang==='zh'?'zh-CN':lang,rate}))).catch(e=>{if(e?.code==='not_granted'){tts=null;draw()}else if(e?.code==='busy'||e?.code==='rate_limited')toast('Giọng đọc đang bận. Chờ vài giây rồi bấm lại.')}).finally(()=>playing=false);
-  if(self.speechSynthesis)for(const x of lines){const u=new SpeechSynthesisUtterance(x.text);const vs=voices(lang);u.lang=lang==='en'?'en-US':L[lang].c;if(vs.length){u.voice=vs[who.indexOf(x.who||'')%vs.length];u.lang=u.voice.lang}else if(speechSynthesis.getVoices().length&&!warned[lang]){warned[lang]=1;toast(`Máy này chưa có giọng ${low(lang)}. Bạn thử mở bằng Chrome hoặc Edge nhé.`)}u.rate=rate;speechSynthesis.speak(u)}
+  stopTalk();const n=++turn;
+  if(!tts)return webSay(lines,rate,lang,n);
+  const V=['airy','buttery'],who=[...new Set(lines.map(x=>x.who||''))];
+  if(sound&&!sound.on){waiting=[lines,rate,lang];toast('Bấm nút âm thanh ở góc dưới bên phải để bật tiếng.')}
+  return tts.speak(lines.map(x=>({text:x.text,voice:V[who.indexOf(x.who||'')%2],language:lang==='zh'?'zh-CN':lang,rate}))).then(()=>mark('đã đọc xong bằng giọng của Claude')).catch(e=>{
+    const c=e?.code;if(n!==turn)return;mark(`giọng của Claude báo "${c||'lỗi lạ'}"`);
+    if(c==='stopped')return;
+    if(c==='not_granted'){tts=null;ttsOff=true;draw();return toast('Giọng đọc đang tắt cho trang này. Bật lại trong phần quyền của trang.')}
+    if(c==='busy')return toast('Micro đang bật. Tắt micro rồi bấm nghe lại.');
+    if(c==='no_gesture')return toast('Bấm nghe thêm một lần nữa nhé.');
+    if(c==='unavailable')tts=null;
+    if(synth)return webSay(lines,rate,lang,n);
+    toast(c==='rate_limited'?'Bạn đã nghe nhiều trong giờ này. Chờ một lát rồi bấm lại.':'Giọng đọc đang trục trặc. Chờ vài giây rồi bấm lại.')});
 }
-function stopTalk(){if(!playing)return;playing=false;try{tts?.stop()}catch{}try{self.speechSynthesis?.cancel()}catch{}}
-const canTalk=()=>tts||self.speechSynthesis;
+// Giọng của trình duyệt. Lần 1 dùng giọng hợp nhất; không ra tiếng thì lần 2 để máy tự chọn; vẫn không thì báo.
+function webSay(lines,rate,lang,n,again=false){
+  if(!synth){mark('trình duyệt không có giọng đọc');return toast('Trình duyệt này không có giọng đọc. Bạn mở trang bằng Safari hoặc Chrome nhé.')}
+  const vs=again?[]:voices(lang),who=[...new Set(lines.map(x=>x.who||''))];let begun=false,t;
+  const fail=w=>{if(n!==turn||begun)return;clearTimeout(t);mark(`${low(lang)}: ${w}`);
+    if(!again){n=++turn;synth.cancel();return setTimeout(()=>{if(n===turn)webSay(lines,rate,lang,n,true)},150)}
+    turn++;synth.cancel();toast(`Máy chưa phát được giọng đọc. Vào ${inTab()}, mục Giọng đọc để xem cách sửa.`)};
+  // giữ tham chiếu tới từng câu: Chrome có thể dọn mất câu đang đọc
+  held=lines.map(x=>{const u=new SpeechSynthesisUtterance(x.text),v=vs.length?vs[who.indexOf(x.who||'')%Math.min(vs.length,2)]:null;
+    if(v)u.voice=v;u.lang=v?v.lang.replace('_','-'):ACC[lang];u.rate=rate;
+    u.onstart=u.onboundary=u.onend=()=>{if(n!==turn)return;begun=true;clearTimeout(t);mark(`${low(lang)}: máy báo đang đọc bằng giọng ${v?.name||'mặc định'}`)};
+    u.onerror=e=>{if(e.error!=='canceled'&&e.error!=='interrupted')fail(`lỗi ${e.error}`)};return u});
+  if(!again&&!vs.length&&synth.getVoices().length&&!warned[lang]){warned[lang]=1;toast(`Máy này chưa có giọng ${low(lang)}. Vào ${inTab()}, mục Giọng đọc để xem cách cài.`)}
+  const go=()=>{if(n!==turn)return;held.forEach(u=>synth.speak(u));synth.resume();t=setTimeout(()=>fail('máy không trả lời'),4000)};
+  // speak() ngay sau cancel() hay bị nuốt mất, nên chờ một nhịp. Máy đang rảnh thì đọc luôn, vì iPhone cần đọc ngay trong cú chạm.
+  const w=150-(Date.now()-cut);if(w>0)setTimeout(go,w);else go();
+}
+function stopTalk(){turn++;waiting=null;try{tts?.stop()?.catch?.(()=>{})}catch{}try{if(synth?.speaking||synth?.pending){synth.cancel();cut=Date.now()}}catch{}}
+const canTalk=()=>!ttsOff&&(tts||synth);
 const box=()=>ui.s?ui.s:ui.t;
 function micTap(){
   if(mic){dict.stop();return}
@@ -190,7 +225,7 @@ function lesson(){
   const s=ui.s,x=s.lesson,l=s.lang;
   if(!x&&!s.only)return`<h2>${L[l].n}</h2>${errBox()}<div class="row">${btn('start','Soạn lại','go',`data-l="${l}"`)}${btn('built','Dùng bài có sẵn')}${btn('quit','Về trang đầu','link')}</div>`;
   const top=s.step>3?'':`<div class="row sp"><h2 class="${l}">${s.only?'Ôn nhanh':esc(x.title)}</h2>${btn('quit','Thoát','link')}</div>${s.only?'':`<ol class="steps">${STEP.map((n,i)=>`<li class="${i<=s.step?'on':''}">${n}</li>`).join('')}</ol>`}${errBox()}`;
-  if(s.step===0){const q=x.question,a=s.ans>=0;return top+(x.pic?`<div class="pics" aria-hidden="true" style="margin-bottom:8px">${esc(x.pic)}</div>`:'')+`<p>Nghe trước, chưa nhìn chữ. Nghe lại bao nhiêu lần cũng được.</p>${canTalk()?`<div class="row" style="margin-bottom:22px">${btn('all','Nghe cả đoạn','go')}${btn('slow','Nghe chậm')}${btn('hush','Dừng')}</div>`:'<div class="note">Trình duyệt này không có giọng đọc, bạn đọc chữ nhé.</div>'}<h3>${esc(q.q)}</h3>${q.options.map((o,i)=>btn('ans',esc(o),`opt ${a?(i===q.answer?'y':i===s.ans?'n':''):''}`,`data-k="${i}" ${a?'disabled':''}`)).join('')}${a?`<p><b>${s.ans===q.answer?'Đúng rồi.':'Chưa đúng.'}</b> ${esc(q.why)}</p>`:''}${s.rev||!canTalk()?x.lines.map(y=>lineHtml(y,l,false)).join(''):''}<div class="row" style="margin-top:18px">${a?btn('next','Xem giải thích','go'):''}${s.rev?'':btn('rev','Hiện chữ','link')}</div>`}
+  if(s.step===0){const q=x.question,a=s.ans>=0;return top+(x.pic?`<div class="pics" aria-hidden="true" style="margin-bottom:8px">${esc(x.pic)}</div>`:'')+`<p>Nghe trước, chưa nhìn chữ. Nghe lại bao nhiêu lần cũng được.</p>${canTalk()?`<div class="row" style="margin-bottom:22px">${btn('all','Nghe cả đoạn','go')}${btn('slow','Nghe chậm')}${btn('hush','Dừng')}<a href="#sheri-nho" class="s">Không nghe thấy tiếng?</a></div>`:'<div class="note">Trình duyệt này không có giọng đọc, bạn đọc chữ nhé. Muốn nghe thì mở trang bằng Safari hoặc Chrome.</div>'}<h3>${esc(q.q)}</h3>${q.options.map((o,i)=>btn('ans',esc(o),`opt ${a?(i===q.answer?'y':i===s.ans?'n':''):''}`,`data-k="${i}" ${a?'disabled':''}`)).join('')}${a?`<p><b>${s.ans===q.answer?'Đúng rồi.':'Chưa đúng.'}</b> ${esc(q.why)}</p>`:''}${s.rev||!canTalk()?x.lines.map(y=>lineHtml(y,l,false)).join(''):''}<div class="row" style="margin-top:18px">${a?btn('next','Xem giải thích','go'):''}${s.rev?'':btn('rev','Hiện chữ','link')}</div>`}
   if(s.step===1)return top+`${x.lines.map(y=>lineHtml(y,l)).join('')}<div class="langs" style="margin-block:24px"><div class="box"><h3>Từ mới</h3>${x.words.map((w,i)=>`<div class="word"><div class="pics" style="font-size:24px">${esc(w.pic)}</div><div><b lang="${l}">${esc(w.term)}</b> <span class="s">${esc(w.reading)}</span><div>${esc(w.vi)}${w.hv?` (Hán Việt: ${esc(w.hv)})`:''}</div>${w.hook?`<div class="s">${esc(w.hook)}</div>`:''}${btn('word','Mở thẻ từ','link',`data-n="${i}" style="padding-left:0"`)}</div>${say(w.term,l)}</div>`).join('')}</div><div class="box"><h3>Mẫu câu</h3><p><b>${esc(x.pattern.form)}</b><br>${esc(x.pattern.vi)}</p><p lang="${l}">${esc(x.pattern.example)}</p><h3>Chỗ khó nghe và khó nói</h3><ul style="padding-left:20px;margin:0">${x.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></div></div>${btn('next','Tập nói','go')}`;
   if(s.step===2){const r=x.role,last=s.turns.filter(t=>!t.me).at(-1),h=(last||r).hints||[];
     const bub=t=>t.me?`<div class="msg me" lang="${l}">${esc(t.text)}</div>${t.ok?'<p class="s" style="margin-left:auto;width:fit-content">Câu này ổn.</p>':''}${arr(t.fixes).map(f=>`<div class="fix"><del>${esc(f.wrong)}</del> → <ins>${esc(f.right)}</ins><div>${esc(f.why)}</div></div>`).join('')}`:`<div class="msg"><div class="row"><div style="flex:1"><div lang="${l}">${esc(t.text)}</div>${t.reading?`<div class="s">${esc(t.reading)}</div>`:''}<div class="s">${esc(t.vi)}</div></div>${say(t.text,l)}</div></div>`;
@@ -218,11 +253,14 @@ function prog(){
   return`<h1 style="margin-bottom:22px">Tiến bộ</h1><div class="nums"><div><b>${f.length}</b>buổi đã học</div><div><b>${S.reduce((a,x)=>a+x.min,0)}</b>phút</div><div><b>${C.filter(c=>c.type==='word'&&c.box>=3).length}</b>từ đã nhớ</div><div><b>${C.filter(c=>c.type==='error'&&c.box>=3).length}</b>lỗi đã sửa được</div></div><p class="s">Một từ được tính là đã nhớ sau 3 lần ôn đúng liên tiếp.</p>
   <section style="margin-top:28px"><h2>Trình độ</h2><div class="langs">${P.order.map(l=>`<div class="box"><h3 class="${l}">${L[l].n}</h3><div class="big">${LN[P.level[l]]}</div><div class="bar ${l}"><i style="width:${Math.max(3,LV.indexOf(P.level[l])*20)}%"></i></div>${(P.tested[l]||[]).map(t=>`<div class="s">${t.date.split('-').reverse().join('/')}: ${t.level}</div>`).join('')||'<div class="s">Chưa kiểm tra</div>'}</div>`).join('')}</div></section>
   <section><h2>Các buổi gần đây</h2>${S.slice(0,20).map(x=>`<div class="it"><div><b>${esc(x.title)}</b><div class="s">${L[x.lang].n}, ${x.date.split('-').reverse().join('/')}, ${x.min} phút</div></div></div>`).join('')||'<p>Chưa có buổi nào. Buổi đầu tiên sẽ hiện ở đây.</p>'}</section>`}
+const help=()=>`<section id="giong"><h2>Giọng đọc</h2><p>Bấm nghe thử. Nếu không có tiếng, xem phần bên dưới.</p><div class="row" style="margin-bottom:12px">${canTalk()?[['en','Hello, nice to meet you.'],['zh','你好，很高兴认识你。'],['fr','Bonjour, enchanté.']].map(([l,t])=>btn('say','Thử '+low(l),'',`data-t="${esc(t)}" data-l="${l}"`)).join(''):ttsOff?'Giọng đọc đang tắt trong phần quyền của trang.':'Trình duyệt này không có giọng đọc. Bạn mở trang bằng Safari hoặc Chrome nhé.'}</div>
+  <ul style="padding-left:20px;margin:0 0 10px"><li>Trên iPhone: tắt chế độ im lặng, rồi tăng âm lượng trong lúc đang nghe.</li><li>Nếu bạn mở trang từ Zalo, Facebook hoặc Messenger: mở lại bằng Safari hoặc Chrome.</li><li>Nếu chỉ thiếu một thứ tiếng: trên iPhone vào Cài đặt, Trợ năng, Nội dung được đọc, Giọng nói để tải giọng. Trên Android vào Cài đặt, tìm "chuyển văn bản thành giọng nói".</li><li>Vẫn không được: đóng hẳn trình duyệt rồi mở lại.</li></ul>
+  <p class="s">Tình trạng: <span id="tinh-trang">${esc(last)}</span>. Nguồn giọng: ${tts?'Claude':synth?`trình duyệt, có ${['en','zh','fr'].map(l=>voices(l).length+' giọng '+low(l)).join(', ')}`:'không có'}.</p></section>`;
 const langSet=()=>`<section><h2>Ngôn ngữ và trình độ</h2>${P.order.map((l,i)=>`<div class="it"><div><b class="${l}">${L[l].n}</b><div class="s">${AIM[i]} buổi mỗi tuần</div></div><div><select id="lv-${l}" data-i="lv" data-l="${l}" aria-label="Trình độ ${L[l].n}">${LV.map(v=>`<option value="${v}" ${P.level[l]===v?'selected':''}>${LN[v]}</option>`).join('')}</select></div>${i?btn('main','Đặt làm chính','link',`data-l="${l}"`):'<span class="s">Đang là chính</span>'}</div>`).join('')}</section>`;
-const mem=()=>WEB?`<h1 style="margin-bottom:12px">Cài đặt</h1><p>Chọn ngôn ngữ chính và trình độ của bạn. Mọi thứ chỉ nằm trong trình duyệt này, không gửi đi đâu.</p>${langSet()}`:`<h1 style="margin-bottom:12px">Sheri nhớ gì về bạn</h1><p>Sheri chỉ dùng những điều ở trang này, cùng sổ ôn và các buổi học, để soạn bài. Bạn sửa lúc nào cũng được.</p>
+const mem=()=>WEB?`<h1 style="margin-bottom:12px">Cài đặt</h1><p>Chọn ngôn ngữ chính và trình độ của bạn. Mọi thứ chỉ nằm trong trình duyệt này, không gửi đi đâu.</p>${langSet()}${help()}`:`<h1 style="margin-bottom:12px">Sheri nhớ gì về bạn</h1><p>Sheri chỉ dùng những điều ở trang này, cùng sổ ôn và các buổi học, để soạn bài. Bạn sửa lúc nào cũng được.</p>
   <section><label for="about">Về bạn</label><textarea id="about" data-i="about" placeholder="Ví dụ: công việc, sở thích, tình huống bạn hay gặp">${esc(P.about)}</textarea></section>
   <section><label>Chủ đề bạn thích</label><div class="row">${TOPICS.map(t=>btn('topic',t,'chip',`data-k="${t}" aria-pressed="${P.topics.includes(t)}"`)).join('')}</div></section>
-  ${langSet()}`;
+  ${langSet()}${help()}`;
 
 // ---- Khám phá
 const TABS=[['pho','Khu phố'],['xem','Phim và nhạc'],['hinh','Chữ biến hình'],['doc','Cách đọc'],['biet','Từ bạn đã biết']];
@@ -331,7 +369,11 @@ addEventListener('hashchange',go);
 $('dlg').addEventListener('close',()=>{stopTalk();writers=[];ui.w=null;$('dlg').innerHTML='';if(ready&&!busy)draw()});$('dlg').addEventListener('click',e=>{if(e.target===$('dlg'))$('dlg').close()});
 const use=n=>self.claude?.use?timed(self.claude.use(n),n==='db'||n==='user'?12000:70000).catch(()=>null):Promise.resolve(null);
 use('sample').then(x=>{sample=x;if(ready&&!busy&&!ui.s&&!ui.t&&!ui.w)draw()});
-use('tts').then(x=>{tts=x;if(ready&&!busy&&!ui.s&&!ui.w)draw()});
+use('tts').then(x=>{tts=x;
+  // Trên điện thoại, Claude tự vẽ nút âm thanh và chỉ người học bật được. Chừa sẵn chỗ cho nút đó.
+  if(x?.soundButton){const b=$('snd');b.hidden=false;x.soundButton(b).then(own=>{if(!own){b.hidden=true;return}sound={on:false};
+    x.onSound?.(e=>{sound.on=e.on;if(e.on&&waiting){const w=waiting;speak(...w)}})}).catch(()=>{b.hidden=true})}
+  if(ready&&!busy&&!ui.s&&!ui.w)draw()});
 use('dictation').then(d=>{dict=d;if(!d)return;
   d.onPartial(({text})=>{partial=text;if($('part'))$('part').textContent=text});
   d.onFinal(({text})=>{const b=box();if(!b)return;b.text=(b.text?b.text+text:text.trimStart());const t=document.querySelector('[data-i=text]');if(t)t.value=b.text;draft()});
